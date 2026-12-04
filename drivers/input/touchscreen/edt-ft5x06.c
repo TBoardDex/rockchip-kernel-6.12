@@ -73,6 +73,7 @@
 #define EDT_SWITCH_MODE_DELAY		5 /* msec */
 #define EDT_RAW_DATA_RETRIES		100
 #define EDT_RAW_DATA_DELAY		1000 /* usec */
+#define EDT_POLL_MS			20 /* polled mode interval, msec */
 
 #define EDT_DEFAULT_NUM_X		1024
 #define EDT_DEFAULT_NUM_Y		1024
@@ -139,6 +140,9 @@ struct edt_ft5x06_ts_data {
 	u8 tdata_cmd;
 	int tdata_len;
 	int tdata_offset;
+	bool polled;
+	struct delayed_work poll_work;
+	u32 poll_slots;
 
 	char name[EDT_NAME_LEN];
 	char fw_version[EDT_NAME_LEN];
@@ -313,31 +317,78 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 		goto out;
 	}
 
-	for (i = 0; i < tsdata->max_support_points; i++) {
-		u8 *buf = &rdbuf[i * tsdata->point_len + tsdata->tdata_offset];
+	if (tsdata->polled) {
+		/*
+		 * Polled mode: the controller does not clear its point
+		 * registers after the finger is lifted (with an IRQ the
+		 * driver would simply stop being called). Use the touch
+		 * count register (reg 0x02, rdbuf[2]) to release stale
+		 * slots, otherwise BTN_TOUCH stays asserted forever.
+		 */
+		unsigned int num_touches = min(rdbuf[2] & 0x0f,
+					       tsdata->max_support_points);
+		u32 now = 0;
 
-		type = buf[0] >> 6;
-		/* ignore Reserved events */
-		if (type == TOUCH_EVENT_RESERVED)
-			continue;
+		for (i = 0; i < num_touches; i++) {
+			u8 *buf = &rdbuf[i * tsdata->point_len +
+					 tsdata->tdata_offset];
 
-		/* M06 sometimes sends bogus coordinates in TOUCH_DOWN */
-		if (tsdata->version == EDT_M06 && type == TOUCH_EVENT_DOWN)
-			continue;
+			x = get_unaligned_be16(buf) & 0x0fff;
+			y = get_unaligned_be16(buf + 2) & 0x0fff;
+			/* The FT5x26 send the y coordinate first */
+			if (tsdata->version == EV_FT)
+				swap(x, y);
 
-		x = get_unaligned_be16(buf) & 0x0fff;
-		y = get_unaligned_be16(buf + 2) & 0x0fff;
-		/* The FT5x26 send the y coordinate first */
-		if (tsdata->version == EV_FT)
-			swap(x, y);
-
-		id = (buf[2] >> 4) & 0x0f;
-
-		input_mt_slot(tsdata->input, id);
-		if (input_mt_report_slot_state(tsdata->input, MT_TOOL_FINGER,
-					       type != TOUCH_EVENT_UP))
-			touchscreen_report_pos(tsdata->input, &tsdata->prop,
+			now |= BIT(i);
+			input_mt_slot(tsdata->input, i);
+			input_mt_report_slot_state(tsdata->input,
+						   MT_TOOL_FINGER, true);
+			touchscreen_report_pos(tsdata->input,
+					       &tsdata->prop,
 					       x, y, true);
+		}
+
+		/* release slots that were active but are not anymore */
+		for (i = 0; i < tsdata->max_support_points; i++) {
+			if ((tsdata->poll_slots & BIT(i)) && !(now & BIT(i))) {
+				input_mt_slot(tsdata->input, i);
+				input_mt_report_slot_state(tsdata->input,
+							   MT_TOOL_FINGER,
+							   false);
+			}
+		}
+
+		tsdata->poll_slots = now;
+	} else {
+		for (i = 0; i < tsdata->max_support_points; i++) {
+			u8 *buf = &rdbuf[i * tsdata->point_len +
+					 tsdata->tdata_offset];
+
+			type = buf[0] >> 6;
+			/* ignore Reserved events */
+			if (type == TOUCH_EVENT_RESERVED)
+				continue;
+
+			/* M06 sometimes sends bogus coordinates in TOUCH_DOWN */
+			if (tsdata->version == EDT_M06 && type == TOUCH_EVENT_DOWN)
+				continue;
+
+			x = get_unaligned_be16(buf) & 0x0fff;
+			y = get_unaligned_be16(buf + 2) & 0x0fff;
+			/* The FT5x26 send the y coordinate first */
+			if (tsdata->version == EV_FT)
+				swap(x, y);
+
+			id = (buf[2] >> 4) & 0x0f;
+
+			input_mt_slot(tsdata->input, id);
+			if (input_mt_report_slot_state(tsdata->input,
+						       MT_TOOL_FINGER,
+						       type != TOUCH_EVENT_UP))
+				touchscreen_report_pos(tsdata->input,
+						       &tsdata->prop,
+						       x, y, true);
+		}
 	}
 
 	input_mt_report_pointer_emulation(tsdata->input, true);
@@ -1137,6 +1188,18 @@ static void edt_ft5x06_disable_regulators(void *arg)
 	regulator_disable(data->iovcc);
 }
 
+static void edt_ft5x06_ts_poll_work(struct work_struct *work)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(work, struct edt_ft5x06_ts_data, poll_work.work);
+
+	edt_ft5x06_ts_isr(0, tsdata);
+
+	if (tsdata->polled)
+		schedule_delayed_work(&tsdata->poll_work,
+				      msecs_to_jiffies(EDT_POLL_MS));
+}
+
 static int edt_ft5x06_ts_probe(struct i2c_client *client)
 {
 	const struct i2c_device_id *id = i2c_client_get_device_id(client);
@@ -1332,22 +1395,34 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 		return error;
 	}
 
-	irq_flags = irq_get_trigger_type(client->irq);
-	if (irq_flags == IRQF_TRIGGER_NONE)
-		irq_flags = IRQF_TRIGGER_FALLING;
-	irq_flags |= IRQF_ONESHOT;
-
-	error = devm_request_threaded_irq(&client->dev, client->irq,
-					  NULL, edt_ft5x06_ts_isr, irq_flags,
-					  client->name, tsdata);
-	if (error) {
-		dev_err(&client->dev, "Unable to request touchscreen IRQ.\n");
-		return error;
-	}
-
 	error = input_register_device(input);
 	if (error)
 		return error;
+
+	if (client->irq <= 0) {
+		/* No IRQ wired (e.g. CON15 without TP_INT): poll the device. */
+		tsdata->polled = true;
+		INIT_DELAYED_WORK(&tsdata->poll_work, edt_ft5x06_ts_poll_work);
+		schedule_delayed_work(&tsdata->poll_work,
+				      msecs_to_jiffies(EDT_POLL_MS));
+		dev_info(&client->dev, "no IRQ, polling every %dms\n",
+			 EDT_POLL_MS);
+	} else {
+		irq_flags = irq_get_trigger_type(client->irq);
+		if (irq_flags == IRQF_TRIGGER_NONE)
+			irq_flags = IRQF_TRIGGER_FALLING;
+		irq_flags |= IRQF_ONESHOT;
+
+		error = devm_request_threaded_irq(&client->dev, client->irq,
+						  NULL, edt_ft5x06_ts_isr,
+						  irq_flags, client->name,
+						  tsdata);
+		if (error) {
+			dev_err(&client->dev,
+				"Unable to request touchscreen IRQ.\n");
+			return error;
+		}
+	}
 
 	edt_ft5x06_ts_prepare_debugfs(tsdata, dev_driver_string(&client->dev));
 
@@ -1395,7 +1470,8 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
 	 * settings. Disable the irq to avoid adjusting each host till the
 	 * device is back in a full functional state.
 	 */
-	disable_irq(tsdata->client->irq);
+	if (!tsdata->polled)
+		disable_irq(tsdata->client->irq);
 
 	gpiod_set_value_cansleep(reset_gpio, 1);
 	usleep_range(1000, 2000);
@@ -1457,7 +1533,8 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 		msleep(300);
 
 		edt_ft5x06_restore_reg_parameters(tsdata);
-		enable_irq(tsdata->client->irq);
+		if (!tsdata->polled)
+			enable_irq(tsdata->client->irq);
 
 		if (tsdata->factory_mode)
 			ret = edt_ft5x06_factory_mode(tsdata);

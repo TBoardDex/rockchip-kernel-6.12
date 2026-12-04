@@ -19089,7 +19089,7 @@ static irqreturn_t vop2_isr(int irq, void *data)
 			u32 post_buf_empty_line = vop2_read_vcnt(vp);
 
 			vop2_handle_post_buf_empty(crtc);
-			DRM_DEV_ERROR_RATELIMITED(vop2->dev, "POST_BUF_EMPTY irq err at vp%u line %u\n",
+			dev_dbg_ratelimited(vop2->dev, "POST_BUF_EMPTY irq err at vp%u line %u\n",
 						  vp->id, post_buf_empty_line);
 			active_irqs &= ~POST_BUF_EMPTY_INTR;
 			ret = IRQ_HANDLED;
@@ -19322,7 +19322,7 @@ static irqreturn_t vop3_vp_isr(int irq, void *data)
 		} else {
 			post_buf_empty_line = vop2_read_vcnt(vp);
 		}
-		DRM_DEV_ERROR_RATELIMITED(vop2->dev, "POST_BUF_EMPTY_INTR irq err at vp%u line %u\n",
+		dev_dbg_ratelimited(vop2->dev, "POST_BUF_EMPTY_INTR irq err at vp%u line %u\n",
 					  vp->id, post_buf_empty_line);
 		active_irqs &= ~POST_BUF_EMPTY_INTR;
 		ret = IRQ_HANDLED;

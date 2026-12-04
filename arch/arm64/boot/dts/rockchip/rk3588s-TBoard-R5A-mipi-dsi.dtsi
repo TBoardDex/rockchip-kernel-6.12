@@ -1,0 +1,113 @@
+/*
+ * MIPI DSI panel on CON15 for RK3588S TBoard-R5A (standard 15Pin MIPI DSI)
+ *
+ * Hardware:
+ *   LCD_PWREN_H = GPIO3_C2 -> U24 load switch EN -> VCC_MIPI (active high)
+ *   I2C4_SCL_M3 / I2C4_SDA_M3 on CON15
+ *
+ * Panel identified 2026-12-01: Raspberry Pi official 7" 800x480 touchscreen.
+ *   I2C4 0x45 = ATTINY88 power/backlight MCU (REG_ID 0x80 = 0xc3 "ver 2")
+ *   I2C4 0x38 = touch controller
+ *   DSI      = TC358762 DSI->DPI bridge (NOT a plain DCS panel)
+ * This is driven by panel-raspberrypi-touchscreen.c (CONFIG_DRM_PANEL_RASPBERRYPI_TOUCHSCREEN),
+ * which powers the bridge via I2C 0x45 and configures the TC358762 via DSI
+ * generic writes. A plain DCS init sequence (simple-panel-dsi) will NOT work.
+ *
+ * Included by rk3588s-TBoard-R5A.dts after the SoC dtsi.
+ */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+#include <dt-bindings/display/drm_mipi_dsi.h>
+
+/ {
+	vcc3v3_lcd_n: vcc3v3-lcd0-n {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc3v3_lcd0_n";
+		regulator-boot-on;
+		regulator-always-on;
+		enable-active-high;
+		gpio = <&gpio3 RK_PC2 GPIO_ACTIVE_HIGH>;
+		vin-supply = <&vcc_3v3_s3>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&lcd_pwr_en_gpio>;
+	};
+};
+
+&pinctrl {
+	lcd {
+		lcd_pwr_en_gpio: lcd-pwr-en-gpio {
+			rockchip,pins = <3 RK_PC2 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
+
+&i2c4 {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c4m3_xfer>;
+
+	/* Raspberry Pi 7" DSI touchscreen: ATTINY88 power/backlight MCU @ 0x45.
+	 * The driver finds the DSI host through this node's port endpoint. */
+	rpi_panel: lcd@45 {
+		compatible = "raspberrypi,7inch-touchscreen-panel";
+		reg = <0x45>;
+
+		port {
+			panel_dsi_in: endpoint {
+				remote-endpoint = <&dsi0_out_panel>;
+			};
+		};
+	};
+
+	/* Touch controller @ 0x38 (FT5406-compatible). CON15 has no TP_INT /
+	 * TP_RST nets, so the driver runs in software-polling mode (no
+	 * interrupt-gpios). */
+	touchscreen@38 {
+		compatible = "edt,edt-ft5406";
+		reg = <0x38>;
+		touchscreen-size-x = <800>;
+		touchscreen-size-y = <480>;
+		/* Panel is mounted 180-deg rotated: both axes inverted */
+		touchscreen-inverted-x;
+		touchscreen-inverted-y;
+	};
+};
+
+&mipi_dcphy0 {
+	status = "okay";
+};
+
+/* HDMI0 -> VP0, DP0 -> VP2, so DSI0 uses the free VP3 */
+&dsi0_in_vp3 {
+	status = "okay";
+};
+
+&route_dsi0 {
+	status = "okay";
+	connect = <&vp3_out_dsi0>;
+};
+
+&dsi0 {
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	/* Override DSI lane HS rate: driver default = pixel rate (no
+	 * protocol overhead margin in non-burst sync-pulse mode), which
+	 * causes per-line underrun (POST_BUF_EMPTY / striped display).
+	 * 800Mbps gives ~680Mbps effective throughput > 620Mbps needed.
+	 */
+	rockchip,lane-rate = <800>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+			dsi0_out_panel: endpoint {
+				remote-endpoint = <&panel_dsi_in>;
+			};
+		};
+	};
+};
