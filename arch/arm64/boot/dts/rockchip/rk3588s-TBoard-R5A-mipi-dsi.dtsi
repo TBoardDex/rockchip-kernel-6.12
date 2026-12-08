@@ -92,10 +92,10 @@
 	#address-cells = <1>;
 	#size-cells = <0>;
 
-	/* Override DSI lane HS rate: driver default = pixel rate (no
-	 * protocol overhead margin in non-burst sync-pulse mode), which
-	 * causes per-line underrun (POST_BUF_EMPTY / striped display).
-	 * 800Mbps gives ~680Mbps effective throughput > 620Mbps needed.
+	/* Override DSI lane HS rate.  The driver default equals the raw
+	 * pixel rate (30MHz x 24bpp = 720Mbps), which leaves no margin for
+	 * DSI packet overhead in non-burst sync-pulse mode; 800Mbps adds
+	 * ~11% headroom for the TC358762 bridge.
 	 */
 	rockchip,lane-rate = <800>;
 
