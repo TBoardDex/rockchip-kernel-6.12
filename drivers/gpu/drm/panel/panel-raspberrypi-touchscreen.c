@@ -192,22 +192,29 @@ struct rpi_touchscreen {
 	struct drm_panel base;
 	struct mipi_dsi_device *dsi;
 	struct i2c_client *i2c;
+	bool absent;
 };
 
 static const struct drm_display_mode rpi_touchscreen_modes[] = {
 	{
-		/* Modeline comes from the Raspberry Pi firmware, with HFP=1
-		 * plugged in and clock re-computed from that.
+		/*
+		 * TC358762 DSI->DPI bridge timing.  The bridge mis-detects the
+		 * incoming DSI video timing on some hosts, which produces a
+		 * horizontal offset.  Fix by passing the DPI timing explicitly
+		 * via HSR/HDISPR/VSR/VDISPR in prepare(), and using the timing
+		 * the Raspberry Pi kernel settled on (raspberrypi_7inch_mode in
+		 * panel-simple.c): HFP=131, HSW=2, HBP=45, clock=30 MHz.
 		 */
-		.clock = 25979400 / 1000,
+		.clock = 30000,
 		.hdisplay = 800,
-		.hsync_start = 800 + 1,
-		.hsync_end = 800 + 1 + 2,
-		.htotal = 800 + 1 + 2 + 46,
+		.hsync_start = 800 + 131,
+		.hsync_end = 800 + 131 + 2,
+		.htotal = 800 + 131 + 2 + 45,
 		.vdisplay = 480,
 		.vsync_start = 480 + 7,
 		.vsync_end = 480 + 7 + 2,
-		.vtotal = 480 + 7 + 2 + 21,
+		.vtotal = 480 + 7 + 2 + 22,
+		.flags = DRM_MODE_FLAG_NVSYNC | DRM_MODE_FLAG_NHSYNC,
 	},
 };
 
@@ -251,6 +258,9 @@ static int rpi_touchscreen_disable(struct drm_panel *panel)
 {
 	struct rpi_touchscreen *ts = panel_to_ts(panel);
 
+	if (ts->absent)
+		return 0;
+
 	rpi_touchscreen_i2c_write(ts, REG_PWM, 0);
 
 	rpi_touchscreen_i2c_write(ts, REG_POWERON, 0);
@@ -269,6 +279,9 @@ static int rpi_touchscreen_prepare(struct drm_panel *panel)
 	struct rpi_touchscreen *ts = panel_to_ts(panel);
 	int i;
 
+	if (ts->absent)
+		return 0;
+
 	rpi_touchscreen_i2c_write(ts, REG_POWERON, 1);
 	/* Wait for nPWRDWN to go low to indicate poweron is done. */
 	for (i = 0; i < 100; i++) {
@@ -286,8 +299,16 @@ static int rpi_touchscreen_prepare(struct drm_panel *panel)
 	rpi_touchscreen_write(ts, PPI_LPTXTIMECNT, 0x03);
 
 	rpi_touchscreen_write(ts, SPICMR, 0x00);
-	rpi_touchscreen_write(ts, LCDCTRL, 0x00100150);
+	rpi_touchscreen_write(ts, LCDCTRL, 0x001a0150);	/* + HSPOL | VSPOL */
 	rpi_touchscreen_write(ts, SYSCTRL, 0x040f);
+
+	/* Pass the DPI output timing explicitly: the TC358762 auto-detection
+	 * of the DSI video timing is unreliable and yields a horizontal
+	 * offset.  Each register packs low16 = first value, high16 = second. */
+	rpi_touchscreen_write(ts, HSR, 0x002d0002);	/* HSW=2 | HBP=45<<16 */
+	rpi_touchscreen_write(ts, HDISPR, 0x00830320);	/* HACT=800 | HFP=131<<16 */
+	rpi_touchscreen_write(ts, VSR, 0x00160002);	/* VSW=2 | VBP=22<<16 */
+	rpi_touchscreen_write(ts, VDISPR, 0x000701e0);	/* VACT=480 | VFP=7<<16 */
 	msleep(100);
 
 	rpi_touchscreen_write(ts, PPI_STARTPPI, 0x01);
@@ -300,6 +321,9 @@ static int rpi_touchscreen_prepare(struct drm_panel *panel)
 static int rpi_touchscreen_enable(struct drm_panel *panel)
 {
 	struct rpi_touchscreen *ts = panel_to_ts(panel);
+
+	if (ts->absent)
+		return 0;
 
 	/* Turn on the backlight. */
 	rpi_touchscreen_i2c_write(ts, REG_PWM, 255);
@@ -317,8 +341,15 @@ static int rpi_touchscreen_enable(struct drm_panel *panel)
 static int rpi_touchscreen_get_modes(struct drm_panel *panel,
 				     struct drm_connector *connector)
 {
+	struct rpi_touchscreen *ts = panel_to_ts(panel);
 	unsigned int i, num = 0;
 	static const u32 bus_format = MEDIA_BUS_FMT_RGB888_1X24;
+
+	/* No panel attached: report no modes so the DSI connector stays
+	 * dark and the DRM core picks up HDMI/DP instead.
+	 */
+	if (ts->absent)
+		return 0;
 
 	for (i = 0; i < ARRAY_SIZE(rpi_touchscreen_modes); i++) {
 		const struct drm_display_mode *m = &rpi_touchscreen_modes[i];
@@ -383,21 +414,30 @@ static int rpi_touchscreen_probe(struct i2c_client *i2c)
 
 	ver = rpi_touchscreen_i2c_read(ts, REG_ID);
 	if (ver < 0) {
-		dev_err(dev, "Atmel I2C read failed: %d\n", ver);
-		return -ENODEV;
-	}
+		/*
+		 * The bridge MCU does not answer, i.e. the panel is not
+		 * attached.  Keep probing as a placeholder panel so that the
+		 * DSI host still registers its component (it does so on
+		 * mipi_dsi_attach) and the DRM master can bind, leaving HDMI
+		 * and other outputs working.  get_modes() reports no modes,
+		 * so the DSI output remains dark.
+		 */
+		dev_info(dev, "Raspberry Pi touchscreen not detected (%d), DSI output disabled\n",
+			 ver);
+		ts->absent = true;
+	} else {
+		switch (ver) {
+		case 0xde: /* ver 1 */
+		case 0xc3: /* ver 2 */
+			break;
+		default:
+			dev_err(dev, "Unknown Atmel firmware revision: 0x%02x\n", ver);
+			return -ENODEV;
+		}
 
-	switch (ver) {
-	case 0xde: /* ver 1 */
-	case 0xc3: /* ver 2 */
-		break;
-	default:
-		dev_err(dev, "Unknown Atmel firmware revision: 0x%02x\n", ver);
-		return -ENODEV;
+		/* Turn off at boot, so we can cleanly sequence powering on. */
+		rpi_touchscreen_i2c_write(ts, REG_POWERON, 0);
 	}
-
-	/* Turn off at boot, so we can cleanly sequence powering on. */
-	rpi_touchscreen_i2c_write(ts, REG_POWERON, 0);
 
 	/* Look up the DSI host.  It needs to probe before we do. */
 	endpoint = of_graph_get_next_endpoint(dev->of_node, NULL);
@@ -430,6 +470,7 @@ static int rpi_touchscreen_probe(struct i2c_client *i2c)
 
 	drm_panel_init(&ts->base, dev, &rpi_touchscreen_funcs,
 		       DRM_MODE_CONNECTOR_DSI);
+	ts->base.absent = ts->absent;
 
 	/* This appears last, as it's what will unblock the DSI host
 	 * driver's component bind function.

@@ -299,6 +299,11 @@ struct dw_mipi_dsi2 {
 	unsigned int min_refresh_rate;
 	unsigned int max_refresh_rate;
 	unsigned int refresh_rate_step;
+
+	/* Set when the panel is absent and no DSI encoder/connector was
+	 * created during bind; keeps unbind() symmetric.
+	 */
+	bool no_connector;
 };
 
 static inline struct dw_mipi_dsi2 *host_to_dsi2(struct mipi_dsi_host *host)
@@ -1424,6 +1429,9 @@ dw_mipi_dsi2_connector_detect(struct drm_connector *connector, bool force)
 	if (dsi2->bridge && (dsi2->bridge->ops & DRM_BRIDGE_OP_DETECT))
 		return drm_bridge_detect(dsi2->bridge);
 
+	if (dsi2->panel && dsi2->panel->absent)
+		return connector_status_disconnected;
+
 	return connector_status_connected;
 }
 
@@ -1760,6 +1768,16 @@ static int dw_mipi_dsi2_bind(struct device *dev, struct device *master,
 		return ret;
 	}
 
+	/*
+	 * The panel hardware is not present: skip creating the DSI encoder
+	 * and connector entirely, so the output does not show up as an
+	 * (internal) display at all while HDMI/DP keep working.
+	 */
+	if (dsi2->panel && dsi2->panel->absent) {
+		dsi2->no_connector = true;
+		return 0;
+	}
+
 	dw_mipi_dsi2_get_dsc_params_from_sink(dsi2, dsi2->panel, dsi2->bridge);
 	encoder->possible_crtcs = rockchip_drm_of_find_possible_crtcs(drm_dev,
 								      of_node);
@@ -1829,6 +1847,9 @@ static void dw_mipi_dsi2_unbind(struct device *dev, struct device *master,
 			       void *data)
 {
 	struct dw_mipi_dsi2 *dsi2 = dev_get_drvdata(dev);
+
+	if (dsi2->no_connector)
+		return;
 
 	if (dsi2->sub_dev.connector) {
 		if (dsi2->connector.funcs)

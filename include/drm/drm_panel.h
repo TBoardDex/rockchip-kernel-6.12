@@ -267,6 +267,16 @@ struct drm_panel {
 	 * If true then the panel has been enabled.
 	 */
 	bool enabled;
+
+	/**
+	 * @absent:
+	 *
+	 * Set to true when the panel hardware is not present (e.g. its
+	 * bridge/power MCU does not answer on the control bus).  Such a
+	 * panel exposes no modes and display drivers should report its
+	 * connector as disconnected instead of an internal display.
+	 */
+	bool absent;
 };
 
 void drm_panel_init(struct drm_panel *panel, struct device *dev,
