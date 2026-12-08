@@ -20,6 +20,7 @@
 
 #include "rk3588s-TBoard-R5A-mipi-dsi.dtsi"
 #include "rk3588s-TBoard-R5A-camera.dtsi"
+#include "rk3588s-TBoard-R5A-audio.dtsi"
 
 
 / {
@@ -37,51 +38,6 @@
 			label = "volume up";
 			linux,code = <KEY_VOLUMEUP>;
 			press-threshold-microvolt = <17000>;
-		};
-	};
-
-	dp0_sound: dp0-sound {
-		status = "okay";
-		compatible = "rockchip,hdmi";
-		rockchip,card-name= "rockchip-dp0";
-		rockchip,mclk-fs = <512>;
-		rockchip,cpu = <&spdif_tx2>;
-		rockchip,codec = <&dp0 1>;
-		rockchip,jack-det;
-	};
-
-	hdmi0_sound: hdmi0-sound {
-		status = "okay";
-		compatible = "rockchip,hdmi";
-		rockchip,mclk-fs = <128>;
-		rockchip,card-name = "rockchip-hdmi0";
-		rockchip,cpu = <&i2s5_8ch>;
-		rockchip,codec = <&hdmi0>;
-		rockchip,jack-det;
-	};
-
-	es8316_sound: es8316-sound {
-		status = "okay";
-		compatible = "rockchip,multicodecs-card";
-		rockchip,card-name = "rockchip,es8316-codec";
-		io-channels = <&saradc 3>;
-		io-channel-names = "adc-detect";
-		keyup-threshold-microvolt = <1800000>;
-		poll-interval = <100>;
-		rockchip,pre-power-on-delay-ms = <30>;
-		rockchip,post-power-down-delay-ms = <40>;
-		rockchip,format = "i2s";
-		rockchip,mclk-fs = <256>;
-		rockchip,cpu = <&i2s0_8ch>;
-		rockchip,codec = <&es8316>;
-		rockchip,audio-routing =
-			"Headphone", "HPOL",
-			"Headphone", "HPOR",
-			"MIC2", "Headset Mic";
-		play-pause-key {
-			label = "playpause";
-			linux,code = <KEY_PLAYPAUSE>;
-			press-threshold-microvolt = <2000>;
 		};
 	};
 
@@ -289,18 +245,6 @@
 /* Match the RK806 voltage constraint used by the source board. */
 &vdd_log_s0 {
 	regulator-max-microvolt = <800000>;
-};
-
-&i2s0_8ch {
-	status = "okay";
-	pinctrl-0 = <&i2s0_lrck
-		     &i2s0_sclk
-		     &i2s0_sdi0
-		     &i2s0_sdo0>;
-};
-
-&i2s5_8ch {
-	status = "okay";
 };
 
 &iep {
@@ -606,16 +550,6 @@
 	status = "okay";
 };
 
-&spdif_tx1 {
-	status = "okay";
-	pinctrl-names = "default";
-	pinctrl-0 = <&spdif1m0_tx>;
-};
-
-&spdif_tx2 {
-	status = "okay";
-};
-
 &display_subsystem {
 	clocks = <&hdptxphy0>;
 	clock-names = "hdmi0_phy_pll";
@@ -734,30 +668,6 @@
 		wakeup-source;
 	};
 
-};
-
-/*codec es8316*/
-&i2c7 {
-	status = "okay";
-	pinctrl-names = "default";
-	pinctrl-0 = <&i2c7m0_xfer>;
-
-	es8316: es8316@10 {
-		status = "okay";
-		#sound-dai-cells = <0>;
-		compatible = "everest,es8316";
-		reg = <0x10>;
-		clocks = <&mclkout_i2s0>;
-		clock-names = "mclk";
-		assigned-clocks = <&mclkout_i2s0>;
-		assigned-clock-rates = <12288000>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&i2s0_mclk>;
-	};
-};
-
-&pdm0 {
-	status = "disabled";
 };
 
 &pcie2x1l1 {
