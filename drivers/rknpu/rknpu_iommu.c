@@ -479,11 +479,12 @@ int rknpu_iommu_switch_domain(struct rknpu_device *rknpu_dev, int domain_id)
 		}
 		rknpu_dev->iommu_domain_id = domain_id;
 	} else {
-		dst_domain = iommu_domain_alloc(bus);
-		if (!dst_domain) {
+		dst_domain = iommu_paging_domain_alloc(rknpu_dev->dev);
+		if (IS_ERR(dst_domain)) {
 			LOG_DEV_ERROR(rknpu_dev->dev,
-				      "failed to allocate iommu domain\n");
-			return -EIO;
+				      "failed to allocate iommu domain, ret: %ld\n",
+				      PTR_ERR(dst_domain));
+			return PTR_ERR(dst_domain);
 		}
 		// init domain iova_cookie
 		iommu_get_dma_cookie(dst_domain);

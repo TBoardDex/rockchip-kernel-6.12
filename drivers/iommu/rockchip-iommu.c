@@ -1411,7 +1411,7 @@ static struct iommu_domain *rk_iommu_domain_alloc_paging(struct device *dev)
 	struct rk_iommu_domain *rk_domain;
 	struct rk_iommu *iommu;
 
-	if (!dma_dev)
+	if (!dev || !dma_dev)
 		return NULL;
 
 	rk_domain = kzalloc(sizeof(*rk_domain), GFP_KERNEL);
@@ -1419,6 +1419,8 @@ static struct iommu_domain *rk_iommu_domain_alloc_paging(struct device *dev)
 		return NULL;
 
 	iommu = rk_iommu_from_dev(dev);
+	if (!iommu || !iommu->rk_ops)
+		goto err_free_domain;
 	rk_domain->rk_ops = iommu->rk_ops;
 
 	/*
