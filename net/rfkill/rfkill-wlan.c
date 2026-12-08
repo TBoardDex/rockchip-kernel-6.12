@@ -431,30 +431,31 @@ static int get_wifi_addr_vendor(unsigned char *addr)
 		msleep(500);
 	}
 	ret = rk_vendor_read(WIFI_MAC_ID, addr, 6);
-	if (ret != 6 || is_zero_ether_addr(addr)) {
+	if (ret != 6 || !is_valid_ether_addr(addr)) {
 		LOG("%s: rk_vendor_read wifi mac address failed (%d)\n",
 		    __func__, ret);
-#ifdef CONFIG_WIFI_GENERATE_RANDOM_MAC_ADDR
+		/*
+		 * Generate the address only ONCE and persist it in vendor
+		 * storage.  Failing here leaves dhd with the firmware's
+		 * per-power-cycle random MAC: NetworkManager cannot apply its
+		 * fixed address while the chip reloads, deactivates the device,
+		 * and the resulting WL_REG_ON cycle randomizes the MAC again.
+		 */
 		eth_random_addr(addr);
-		LOG("%s: generate random wifi mac address: "
-		    "%02x:%02x:%02x:%02x:%02x:%02x\n",
-		    __func__, addr[0], addr[1], addr[2], addr[3], addr[4],
-		    addr[5]);
+		LOG("%s: generate random wifi mac address: %pM\n",
+		    __func__, addr);
 		ret = rk_vendor_write(WIFI_MAC_ID, addr, 6);
-		if (ret != 0) {
-			LOG("%s: rk_vendor_write failed %d\n",
+		if (ret != 0)
+			LOG("%s: rk_vendor_write failed %d, MAC not persistent\n",
 			    __func__, ret);
-			memset(addr, 0, 6);
-			return -1;
-		}
-#else
-		return -1;
-#endif
 	} else {
-		LOG("%s: rk_vendor_read wifi mac address: "
-		    "%02x:%02x:%02x:%02x:%02x:%02x\n",
-		    __func__, addr[0], addr[1], addr[2], addr[3], addr[4],
-		    addr[5]);
+		LOG("%s: rk_vendor_read wifi mac address: %pM\n",
+		    __func__, addr);
+	}
+
+	if (!is_valid_ether_addr(addr)) {
+		memset(addr, 0, 6);
+		return -1;
 	}
 	return 0;
 }
@@ -573,6 +574,23 @@ static int wlan_platdata_parse_dt(struct device *dev,
 			strcpy(wifi_chip_type_string, strings);
 	}
 	LOG("%s: wifi_chip_type = %s\n", __func__, wifi_chip_type_string);
+
+	/*
+	 * Optional board-specific fixed MAC.  It wins over vendor storage and
+	 * gives boards without a vendor partition an address that survives
+	 * WL_REG_ON power cycles.  Add this to the wireless-wlan node, e.g.:
+	 *     local-mac-address = [ 00 90 4c c5 12 38 ];
+	 */
+	if (!of_property_read_u8_array(node, "local-mac-address",
+				       wifi_custom_mac_addr, 6) ||
+	    !of_property_read_u8_array(node, "mac-address",
+				       wifi_custom_mac_addr, 6)) {
+		if (is_valid_ether_addr(wifi_custom_mac_addr))
+			LOG("%s: use DT wifi mac address: %pM\n", __func__,
+			    wifi_custom_mac_addr);
+		else
+			memset(wifi_custom_mac_addr, 0, 6);
+	}
 
 	if (of_find_property(node, "keep_wifi_power_on", NULL)) {
 		data->wifi_power_remain = true;

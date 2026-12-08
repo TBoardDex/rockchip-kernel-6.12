@@ -3446,6 +3446,44 @@ int dhd_op_if_update(dhd_pub_t *dhdpub, int ifidx)
 }
 #endif /* DHD_UPDATE_INTF_MAC */
 
+/*
+ * Re-apply the MAC configured by upper layers (NetworkManager's
+ * cloned-mac-address) after every firmware download.  bcmdhd powers the
+ * chip down when an interface is restarted, so the firmware comes back with
+ * a new random address; without this the stack and the dongle disagree,
+ * NM fails activation and the loop repeats forever.
+ */
+static void
+dhd_apply_sticky_mac(dhd_pub_t *dhd)
+{
+	dhd_info_t *info = (dhd_info_t *)dhd->info;
+	dhd_if_t *ifp;
+	struct net_device *net;
+	int ret;
+
+	if (!info || !info->iflist[0])
+		return;
+	ifp = info->iflist[0];
+	net = ifp->net;
+	if (!net || !ifp->set_macaddress)
+		return;
+
+	ret = dhd_iovar(dhd, 0, "cur_etheraddr", (char *)ifp->mac_addr,
+		ETHER_ADDR_LEN, NULL, 0, TRUE);
+	if (ret < 0)
+		DHD_ERROR(("%s: re-apply cur_etheraddr %pM failed ret=%d\n",
+			__FUNCTION__, ifp->mac_addr, ret));
+	else
+		DHD_INFO(("%s: re-applied sticky MAC %pM\n",
+			__FUNCTION__, ifp->mac_addr));
+
+	/* Keep the networking stack's view stable even if the iovar was
+	 * refused because firmware is scanning or still loading. */
+	DEV_ADDR_SET(net, ifp->mac_addr);
+	memcpy(dhd->mac.octet, ifp->mac_addr, ETHER_ADDR_LEN);
+	memcpy(net->perm_addr, ifp->mac_addr, ETHER_ADDR_LEN);
+}
+
 static void
 dhd_set_mac_addr_handler(void *handle, void *event_info, u8 event)
 {
@@ -3479,7 +3517,8 @@ dhd_set_mac_addr_handler(void *handle, void *event_info, u8 event)
 		goto done;
 	}
 
-	ifp->set_macaddress = FALSE;
+	/* Keep set_macaddress set: dhd_apply_sticky_mac() re-applies this
+	 * address after every firmware reload / chip power cycle. */
 
 	if (_dhd_set_mac_address(dhd, ifp->idx, ifp->mac_addr, TRUE) == 0)
 		DHD_INFO(("%s: MACID is overwritten\n",	__FUNCTION__));
@@ -3594,8 +3633,25 @@ dhd_set_mac_address(struct net_device *dev, void *addr)
 	dhdif->set_macaddress = TRUE;
 	dhd_net_if_unlock_local(dhd);
 
+	/* Reflect the requested address immediately.  NetworkManager checks
+	 * ndo_set_mac_address synchronously; deferring this until the deferred
+	 * work/iovar succeeds makes activation fail while firmware reloads,
+	 * and NM restarts the interface (which power-cycles the chip). */
+	DEV_ADDR_SET(dev, dhdif->mac_addr);
+	if (ifidx == 0)
+		memcpy(dhdp->mac.octet, dhdif->mac_addr, ETHER_ADDR_LEN);
+	if (addr_chngd)
+		netdev_state_change(dev);
+
 	WL_MSG(dev->name, "macaddr = %pM\n", dhdif->mac_addr);
 #ifdef WL_CFG80211
+	/* Firmware is downloading or scanning: just cache the address.
+	 * dhd_apply_sticky_mac() pushes it down once the dongle is up. */
+	if (!dhdp->up || dhdp->busstate != DHD_BUS_DATA) {
+		DHD_ERROR(("%s: firmware not ready, cached MAC %pM\n",
+			__FUNCTION__, dhdif->mac_addr));
+		return 0;
+	}
 	/* Check wdev->iftype for the role */
 	if (wl_cfg80211_macaddr_sync_reqd(dev)) {
 		/* Supplicant and certain user layer applications expect macaddress to be
@@ -3621,11 +3677,14 @@ dhd_set_mac_address(struct net_device *dev, void *addr)
 #endif /* WL_STATIC_IF */
 		wl_cfg80211_handle_macaddr_change(dev, dhdif->mac_addr);
 		ret = _dhd_set_mac_address(dhd, ifidx, dhdif->mac_addr, TRUE);
-		if ((ret == BCME_OK) && (addr_chngd == TRUE)) {
-			/* Notify Dev/Address change to upperlayer */
-			netdev_state_change(dev);
-		}
-		return ret;
+		if (ret != BCME_OK)
+			DHD_ERROR(("%s: firmware busy, MAC %pM will be re-applied "
+				"after firmware is ready (ret=%d)\n",
+				__FUNCTION__, dhdif->mac_addr, ret));
+		/* Never fail the ndo: NM would deactivate/restart the interface,
+		 * and the resulting power cycle would randomize the MAC again.
+		 * The address stays cached in ifp->mac_addr/set_macaddress. */
+		return 0;
 	}
 #endif /* WL_CFG80211 */
 
@@ -7163,6 +7222,7 @@ dhd_open(struct net_device *net)
 		DEV_ADDR_SET(net, dhd->pub.mac.octet);
 		(void)memcpy_s(dhd_linux_get_primary_netdev(&dhd->pub)->perm_addr, ETHER_ADDR_LEN,
 			dhd->pub.mac.octet, ETHER_ADDR_LEN);
+		dhd_apply_sticky_mac(&dhd->pub);
 
 #ifdef TOE
 		/* Get current TOE mode from dongle */
@@ -11891,9 +11951,11 @@ dhd_legacy_preinit_ioctls(dhd_pub_t *dhd)
 	}
 #ifdef GET_CUSTOM_MAC_ENABLE
 	else {
-		DHD_ERROR(("%s: can't get custom MAC address, ret=%d\n", __FUNCTION__, ret));
-		ret = BCME_NOTUP;
-		goto done;
+		/* No provisioned MAC: keep the firmware address instead of
+		 * aborting dongle initialization altogether. */
+		DHD_ERROR(("%s: can't get custom MAC address, ret=%d, use firmware MAC\n",
+			__FUNCTION__, ret));
+		ret = 0;
 	}
 #endif /* GET_CUSTOM_MAC_ENABLE */
 	/* Get the default device MAC address directly from firmware */
@@ -13387,6 +13449,11 @@ dhd_preinit_ioctls(dhd_pub_t *dhd)
 	dhd->fw_preinit = FALSE;
 	ret = dhd_legacy_preinit_ioctls(dhd);
 #endif /* DHD_PREINIT_OPTIMISATION */
+
+	/* Firmware has just been (re)downloaded: restore the address configured
+	 * by upper layers before cfg80211 starts scanning. */
+	if (!ret)
+		dhd_apply_sticky_mac(dhd);
 
 	if (!ret && dhd_query_bus_erros(dhd)) {
 		DHD_ERROR(("%s: retrun error due to query errors\n", __FUNCTION__));
