@@ -20,8 +20,10 @@
 #include <linux/i2c.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/rk-camera-module.h>
 
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
@@ -74,7 +76,7 @@
 #define IMX219_REG_VTS			CCI_REG16(0x0160)
 #define IMX219_VTS_MAX			0xffff
 
-#define IMX219_VBLANK_MIN		32
+#define IMX219_VBLANK_MIN		200
 
 /* HBLANK control - read only */
 #define IMX219_PPL_DEFAULT		3448
@@ -346,7 +348,13 @@ struct imx219 {
 	u32 xclk_freq;
 
 	struct gpio_desc *reset_gpio;
+	struct gpio_desc *pwdn_gpio;
 	struct regulator_bulk_data supplies[IMX219_NUM_SUPPLIES];
+
+	u32 module_index;
+	const char *module_facing;
+	const char *module_name;
+	const char *len_name;
 
 	struct v4l2_ctrl_handler ctrl_handler;
 	/* V4L2 Controls */
@@ -910,6 +918,9 @@ static int imx219_get_selection(struct v4l2_subdev *sd,
 	switch (sel->target) {
 	case V4L2_SEL_TGT_CROP: {
 		sel->r = *v4l2_subdev_state_get_crop(state, 0);
+		/* Rockchip CIF does not support crop offsets */
+		sel->r.left = 0;
+		sel->r.top = 0;
 		return 0;
 	}
 
@@ -923,8 +934,9 @@ static int imx219_get_selection(struct v4l2_subdev *sd,
 
 	case V4L2_SEL_TGT_CROP_DEFAULT:
 	case V4L2_SEL_TGT_CROP_BOUNDS:
-		sel->r.top = IMX219_PIXEL_ARRAY_TOP;
-		sel->r.left = IMX219_PIXEL_ARRAY_LEFT;
+		/* Rockchip CIF does not support crop offsets */
+		sel->r.top = 0;
+		sel->r.left = 0;
 		sel->r.width = IMX219_PIXEL_ARRAY_WIDTH;
 		sel->r.height = IMX219_PIXEL_ARRAY_HEIGHT;
 
@@ -952,10 +964,63 @@ static int imx219_init_state(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static void imx219_get_module_inf(struct imx219 *imx219, struct rkmodule_inf *inf)
+{
+	memset(inf, 0, sizeof(*inf));
+	strscpy(inf->base.sensor, "imx219", sizeof(inf->base.sensor));
+	strscpy(inf->base.module, imx219->module_name, sizeof(inf->base.module));
+	strscpy(inf->base.lens, imx219->len_name, sizeof(inf->base.lens));
+}
+
+static long imx219_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
+{
+	struct imx219 *imx219 = to_imx219(sd);
+
+	switch (cmd) {
+	case RKMODULE_GET_MODULE_INFO:
+		imx219_get_module_inf(imx219, (struct rkmodule_inf *)arg);
+		return 0;
+	default:
+		return -ENOIOCTLCMD;
+	}
+}
+
 static const struct v4l2_subdev_core_ops imx219_core_ops = {
 	.subscribe_event = v4l2_ctrl_subdev_subscribe_event,
 	.unsubscribe_event = v4l2_event_subdev_unsubscribe,
+	.ioctl = imx219_ioctl,
 };
+
+static int imx219_g_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
+				struct v4l2_mbus_config *config)
+{
+	struct imx219 *imx219 = to_imx219(sd);
+
+	config->type = V4L2_MBUS_CSI2_DPHY;
+	config->bus.mipi_csi2.num_data_lanes = imx219->lanes;
+
+	return 0;
+}
+
+static int imx219_g_frame_interval(struct v4l2_subdev *sd,
+				   struct v4l2_subdev_state *sd_state,
+				   struct v4l2_subdev_frame_interval *fi)
+{
+	struct v4l2_mbus_framefmt *fmt = NULL;
+
+	if (sd_state)
+		fmt = v4l2_subdev_state_get_format(sd_state, 0);
+
+	/*
+	 * 8MP full-resolution mode runs at 15fps (VTS=3526),
+	 * the other modes run at 30fps (VTS=1763).
+	 */
+	fi->interval.numerator = 1;
+	fi->interval.denominator =
+		(fmt && fmt->height == 2464) ? 15 : 30;
+
+	return 0;
+}
 
 static const struct v4l2_subdev_video_ops imx219_video_ops = {
 	.s_stream = imx219_set_stream,
@@ -967,6 +1032,8 @@ static const struct v4l2_subdev_pad_ops imx219_pad_ops = {
 	.set_fmt = imx219_set_pad_format,
 	.get_selection = imx219_get_selection,
 	.enum_frame_size = imx219_enum_frame_size,
+	.get_mbus_config = imx219_g_mbus_config,
+	.get_frame_interval = imx219_g_frame_interval,
 };
 
 static const struct v4l2_subdev_ops imx219_subdev_ops = {
@@ -997,11 +1064,15 @@ static int imx219_power_on(struct device *dev)
 		return ret;
 	}
 
+	/* Deassert PWDN to power up the sensor */
+	gpiod_set_value_cansleep(imx219->pwdn_gpio, 0);
+	usleep_range(10000, 11000);
+
 	ret = clk_prepare_enable(imx219->xclk);
 	if (ret) {
 		dev_err(dev, "%s: failed to enable clock\n",
 			__func__);
-		goto reg_off;
+		goto pwdn_off;
 	}
 
 	gpiod_set_value_cansleep(imx219->reset_gpio, 1);
@@ -1010,7 +1081,8 @@ static int imx219_power_on(struct device *dev)
 
 	return 0;
 
-reg_off:
+pwdn_off:
+	gpiod_set_value_cansleep(imx219->pwdn_gpio, 1);
 	regulator_bulk_disable(IMX219_NUM_SUPPLIES, imx219->supplies);
 
 	return ret;
@@ -1022,8 +1094,10 @@ static int imx219_power_off(struct device *dev)
 	struct imx219 *imx219 = to_imx219(sd);
 
 	gpiod_set_value_cansleep(imx219->reset_gpio, 0);
-	regulator_bulk_disable(IMX219_NUM_SUPPLIES, imx219->supplies);
 	clk_disable_unprepare(imx219->xclk);
+	/* Assert PWDN to power down the sensor */
+	gpiod_set_value_cansleep(imx219->pwdn_gpio, 1);
+	regulator_bulk_disable(IMX219_NUM_SUPPLIES, imx219->supplies);
 
 	return 0;
 }
@@ -1152,6 +1226,20 @@ static int imx219_probe(struct i2c_client *client)
 	if (imx219_check_hwcfg(dev, imx219))
 		return -EINVAL;
 
+	/* Parse Rockchip camera module information (module/lens names) */
+	ret = of_property_read_u32(dev->of_node, RKMODULE_CAMERA_MODULE_INDEX,
+				   &imx219->module_index);
+	ret |= of_property_read_string(dev->of_node, RKMODULE_CAMERA_MODULE_FACING,
+				       &imx219->module_facing);
+	ret |= of_property_read_string(dev->of_node, RKMODULE_CAMERA_MODULE_NAME,
+				       &imx219->module_name);
+	ret |= of_property_read_string(dev->of_node, RKMODULE_CAMERA_LENS_NAME,
+				       &imx219->len_name);
+	if (ret) {
+		dev_err(dev, "could not get module information!\n");
+		return -EINVAL;
+	}
+
 	imx219->regmap = devm_cci_regmap_init_i2c(client, 16);
 	if (IS_ERR(imx219->regmap))
 		return dev_err_probe(dev, PTR_ERR(imx219->regmap),
@@ -1176,6 +1264,12 @@ static int imx219_probe(struct i2c_client *client)
 	/* Request optional enable pin */
 	imx219->reset_gpio = devm_gpiod_get_optional(dev, "reset",
 						     GPIOD_OUT_HIGH);
+
+	/* Request optional PWDN pin, asserted (power-down) at init */
+	imx219->pwdn_gpio = devm_gpiod_get_optional(dev, "pwdn",
+						    GPIOD_OUT_HIGH);
+	if (IS_ERR(imx219->pwdn_gpio))
+		return PTR_ERR(imx219->pwdn_gpio);
 
 	/*
 	 * The sensor must be powered for imx219_identify_module()
@@ -1232,6 +1326,19 @@ static int imx219_probe(struct i2c_client *client)
 	if (ret < 0) {
 		dev_err_probe(dev, ret, "subdev init error\n");
 		goto error_media_entity;
+	}
+
+	/* Set Rockchip-style sensor entity name (m%02d_%c_imx219 %s) */
+	{
+		char facing = 'b';
+
+		if (imx219->module_facing &&
+		    strcmp(imx219->module_facing, "front") == 0)
+			facing = 'f';
+
+		snprintf(imx219->sd.name, sizeof(imx219->sd.name),
+			 "m%02d_%c_imx219 %s", imx219->module_index, facing,
+			 dev_name(dev));
 	}
 
 	pm_runtime_set_active(dev);

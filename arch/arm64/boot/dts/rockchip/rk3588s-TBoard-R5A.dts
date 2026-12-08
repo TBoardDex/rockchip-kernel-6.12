@@ -19,6 +19,7 @@
 #include "rk3588-linux.dtsi"
 
 #include "rk3588s-TBoard-R5A-mipi-dsi.dtsi"
+#include "rk3588s-TBoard-R5A-camera.dtsi"
 
 
 / {
@@ -908,4 +909,29 @@
 			rockchip,pins = <1 RK_PD3 RK_FUNC_GPIO &pcfg_output_high>;
 		};
 	};
+};
+
+/* Camera (IMX219 on I2C8_M2, MIPI dphy1) - see rk3588s-TBoard-R5A-camera.dtsi */
+&rkcif {
+	status = "okay";
+};
+
+&rkcif_mmu {
+	status = "okay";
+};
+
+&rkisp0 {
+	status = "okay";
+};
+
+&isp0_mmu {
+	status = "okay";
+};
+
+&rkisp1 {
+	status = "okay";
+};
+
+&isp1_mmu {
+	status = "okay";
 };
