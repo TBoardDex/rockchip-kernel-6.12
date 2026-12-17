@@ -223,16 +223,47 @@ static int mc_keys_load_keymap(struct device *dev,
 	return 0;
 }
 
+#if defined(CONFIG_SND_SOC_AW87XXX) && !defined(CONFIG_SND_SOC_AW87XXX_MODULE)
+extern int aw87xxx_set_profile(int dev_index, char *profile);
+
+static char *aw_profile[] = { "Music", "Off" };
+
+enum aw87xxx_dev_index {
+	AW_DEV_0 = 0,
+	AW_DEV_1 = 1,
+};
+
+static int hook_spk_aw87xxx(int id, int on)
+{
+	pr_info("%s id: %d, on: %d\n", __func__, id, on);
+	if (on)
+		aw87xxx_set_profile(id, aw_profile[1]);
+	else
+		aw87xxx_set_profile(id, aw_profile[0]);
+
+	return 0;
+}
+#endif
+
 static void adc_jack_handler(struct work_struct *work)
 {
 	struct multicodecs_data *mc_data = container_of(to_delayed_work(work),
 						  struct multicodecs_data,
 						  handler);
 	struct snd_soc_jack *jack_headset = mc_data->jack_headset;
-	int adc, ret = 0;
+	int adc, type, ret = 0;
 
 	/* Reset unplugging flag before processing jack state */
 	mc_data->headset_unplugging = false;
+
+#if defined(CONFIG_SND_SOC_AW87XXX) && !defined(CONFIG_SND_SOC_AW87XXX_MODULE)
+	if (mc_data->hp_det_gpio) {
+		int hp_det = gpiod_get_value(mc_data->hp_det_gpio);
+
+		hook_spk_aw87xxx(AW_DEV_0, hp_det);
+		hook_spk_aw87xxx(AW_DEV_1, hp_det);
+	}
+#endif
 
 	if (!gpiod_get_value(mc_data->hp_det_gpio)) {
 		snd_soc_jack_report(jack_headset, 0, SND_JACK_HEADSET);
@@ -264,20 +295,29 @@ static void adc_jack_handler(struct work_struct *work)
 		snd_soc_jack_report(jack_headset, SND_JACK_HEADPHONE, SND_JACK_HEADSET);
 		extcon_set_state_sync(mc_data->extcon, EXTCON_JACK_HEADPHONE, true);
 		extcon_set_state_sync(mc_data->extcon, EXTCON_JACK_MICROPHONE, false);
-
-	} else {
-		snd_soc_jack_report(jack_headset,
-				    snd_soc_jack_get_type(jack_headset, adc),
-				    SND_JACK_HEADSET);
-
-		if (snd_soc_jack_get_type(jack_headset, adc) == SND_JACK_HEADSET) {
-			extcon_set_state_sync(mc_data->extcon, EXTCON_JACK_MICROPHONE, true);
-			if (mc_data->poller)
-				mc_keys_poller_start(mc_data->poller);
-		} else {
-			extcon_set_state_sync(mc_data->extcon, EXTCON_JACK_HEADPHONE, true);
-		}
+		return;
 	}
+
+	type = snd_soc_jack_get_type(jack_headset, adc);
+
+	dev_info(mc_data->snd_card.dev,
+		 "headset adc = %d mV, jack type = 0x%x (%s)\n",
+		 adc, type, type == SND_JACK_HEADSET ? "HEADSET" : "HEADPHONE");
+
+	if (type == SND_JACK_HEADSET) {
+		/* 4-pole headset */
+		snd_soc_jack_report(jack_headset, SND_JACK_HEADSET, SND_JACK_HEADSET);
+		extcon_set_state_sync(mc_data->extcon, EXTCON_JACK_MICROPHONE, true);
+		extcon_set_state_sync(mc_data->extcon, EXTCON_JACK_HEADPHONE, false);
+		if (mc_data->poller)
+			mc_keys_poller_start(mc_data->poller);
+		return;
+	}
+
+	/* 3-pole headphone */
+	snd_soc_jack_report(jack_headset, SND_JACK_HEADPHONE, SND_JACK_HEADSET);
+	extcon_set_state_sync(mc_data->extcon, EXTCON_JACK_HEADPHONE, true);
+	extcon_set_state_sync(mc_data->extcon, EXTCON_JACK_MICROPHONE, false);
 };
 
 static irqreturn_t headset_det_irq_thread(int irq, void *data)
@@ -288,7 +328,7 @@ static irqreturn_t headset_det_irq_thread(int irq, void *data)
 	if (!gpiod_get_value(mc_data->hp_det_gpio))
 		mc_data->headset_unplugging = true;
 
-	queue_delayed_work(system_power_efficient_wq, &mc_data->handler, msecs_to_jiffies(200));
+	queue_delayed_work(system_power_efficient_wq, &mc_data->handler, msecs_to_jiffies(500));
 
 	return IRQ_HANDLED;
 };
@@ -966,6 +1006,10 @@ static int rk_multicodecs_probe(struct platform_device *pdev)
 	}
 
 	snd_soc_of_parse_audio_routing(card, "rockchip,audio-routing");
+
+	ret = snd_soc_of_parse_aux_devs(card, "rockchip,aux-devs");
+	if (ret)
+		dev_warn(&pdev->dev, "Audio aux devs invalid/unspecified\n");
 
 	snd_soc_card_set_drvdata(card, mc_data);
 	platform_set_drvdata(pdev, mc_data);
