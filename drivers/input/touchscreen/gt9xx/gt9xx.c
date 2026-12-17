@@ -66,11 +66,16 @@ static u8 gtp_change_x2y = TRUE;
 static u8 gtp_x_reverse = FALSE;
 static u8 gtp_y_reverse = TRUE;
 
+/*  DT 可配 INT 触发极性，0=RISING(INT 空闲低), 1=FALLING(INT 空闲高) */
+static int gtp_int_trigger_cfg = GTP_INT_TRIGGER;
+
 static const char *goodix_ts_name = "goodix-ts";
 static struct workqueue_struct *goodix_wq;
 struct i2c_client * gtp_i2c_connect_client = NULL; 
 static u8 config[GTP_CONFIG_MAX_LENGTH + GTP_ADDR_LENGTH]
                 = {GTP_REG_CONFIG_DATA >> 8, GTP_REG_CONFIG_DATA & 0xff};
+/* goodix,cfg-group0 来自只读的 FDT 映射，需拷到可写缓冲后再使用 */
+static u8 gtp_dt_cfg_buf[GTP_CONFIG_MAX_LENGTH];
 
 #if GTP_HAVE_TOUCH_KEY
     static const u16 touch_key_array[] = GTP_KEY_TAB;
@@ -1385,7 +1390,7 @@ static s32 gtp_get_info(struct goodix_ts_data *ts)
     //ts->abs_x_max = GTP_MAX_WIDTH;
     //ts->abs_y_max = GTP_MAX_HEIGHT;
 
-    ts->int_trigger_type = GTP_INT_TRIGGER;
+    ts->int_trigger_type = gtp_int_trigger_cfg;
         
     opr_buf[0] = (u8)((GTP_REG_CONFIG_DATA+1) >> 8);
     opr_buf[1] = (u8)((GTP_REG_CONFIG_DATA+1) & 0xFF);
@@ -1447,7 +1452,24 @@ static s32 gtp_init_panel(struct goodix_ts_data *ts)
                               CFG_GROUP_LEN(cfg_info_group4),
                               CFG_GROUP_LEN(cfg_info_group5),
                               CFG_GROUP_LEN(cfg_info_group6)};;
-    
+
+    {
+        struct property *cfg_prop;
+        int cfg_prop_len = 0;
+
+        cfg_prop = of_find_property(ts->client->dev.of_node,
+                                    "goodix,cfg-group0", &cfg_prop_len);
+        if (cfg_prop && cfg_prop->value &&
+            cfg_prop_len >= GTP_CONFIG_MIN_LENGTH &&
+            cfg_prop_len <= GTP_CONFIG_MAX_LENGTH) {
+            memcpy(gtp_dt_cfg_buf, cfg_prop->value, cfg_prop_len);
+            send_cfg_buf[0] = gtp_dt_cfg_buf;
+            cfg_info_len[0] = cfg_prop_len;
+            GTP_INFO("Use goodix,cfg-group0 from DT, len %d\n", cfg_prop_len);
+            goto cfg_selected;   /* DT 配置优先，跳过内置兼容表覆盖 */
+        }
+    }
+
     GTP_INFO("  <%s>_%d \n", __func__, __LINE__);
    
     if(m89or101){
@@ -1485,6 +1507,7 @@ static s32 gtp_init_panel(struct goodix_ts_data *ts)
 		cfg_info_len[0] = CFG_GROUP_LEN(gtp_dat_7);
 	}
 
+cfg_selected:
     GTP_DEBUG_FUNC();
     GTP_DEBUG("Config Groups\' Lengths: %d, %d, %d, %d, %d, %d", 
         cfg_info_len[0], cfg_info_len[1], cfg_info_len[2], cfg_info_len[3],
@@ -1595,16 +1618,17 @@ static s32 gtp_init_panel(struct goodix_ts_data *ts)
     config[RESOLUTION_LOC + 1] = (u8)(GTP_MAX_WIDTH>>8);
     config[RESOLUTION_LOC + 2] = (u8)GTP_MAX_HEIGHT;
     config[RESOLUTION_LOC + 3] = (u8)(GTP_MAX_HEIGHT>>8);
-    
-    if (GTP_INT_TRIGGER == 0)  //RISING
+#endif  // GTP_CUSTOM_CFG
+
+    /* 按 DT 极性同步修改下发给芯片的 cfg，checksum 在下方重算 */
+    if (gtp_int_trigger_cfg == 0)  //RISING
     {
-        config[TRIGGER_LOC] &= 0xfe; 
+        config[TRIGGER_LOC] &= 0xfe;
     }
-    else if (GTP_INT_TRIGGER == 1)  //FALLING
+    else if (gtp_int_trigger_cfg == 1)  //FALLING
     {
         config[TRIGGER_LOC] |= 0x01;
     }
-#endif  // GTP_CUSTOM_CFG
     
     check_sum = 0;
     for (i = GTP_ADDR_LENGTH; i < ts->gtp_cfg_len; i++)
@@ -1622,7 +1646,7 @@ static s32 gtp_init_panel(struct goodix_ts_data *ts)
         GTP_ERROR("Read Config Failed, Using Default Resolution & INT Trigger!");
         //ts->abs_x_max = GTP_MAX_WIDTH;
         //ts->abs_y_max = GTP_MAX_HEIGHT;
-        ts->int_trigger_type = GTP_INT_TRIGGER;
+        ts->int_trigger_type = gtp_int_trigger_cfg;
     }
     
 #endif // GTP_DRIVER_SEND_CFG
@@ -2076,7 +2100,6 @@ static s8 gtp_request_input_dev(struct i2c_client *client,
                                 struct goodix_ts_data *ts)
 {
     s8 ret = -1;
-    s8 phys[32];
 #if GTP_HAVE_TOUCH_KEY
     u8 index = 0;
 #endif
@@ -2121,9 +2144,8 @@ static s8 gtp_request_input_dev(struct i2c_client *client,
     input_set_abs_params(ts->input_dev, ABS_MT_WIDTH_MAJOR, 0, 255, 0, 0);
     input_set_abs_params(ts->input_dev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
 
-    sprintf(phys, "input/ts");
     ts->input_dev->name = goodix_ts_name;
-    ts->input_dev->phys = phys;
+    ts->input_dev->phys = "input/ts";
     ts->input_dev->id.bustype = BUS_I2C;
     ts->input_dev->id.vendor = 0xDEAD;
     ts->input_dev->id.product = 0xBEEF;
@@ -2724,6 +2746,11 @@ static int goodix_ts_probe(struct i2c_client *client)
     ts->rst_pin = of_get_named_gpio(np, "reset-gpio", 0);
     ts->pwr_pin = of_get_named_gpio(np, "power-gpio", 0);
     //ts->tp_select_pin = of_get_named_gpio_flags(np, "tp-select-gpio", 0, &tp_select_flags);
+
+    /* gtp_int_tarigger = <0> RISING / <1> FALLING */
+    if (!of_property_read_u32(np, "gtp_int_tarigger", &val))
+        gtp_int_trigger_cfg = val & 0x03;
+    GTP_INFO("INT trigger type: %d (0=RISING, 1=FALLING)", gtp_int_trigger_cfg);
     if (of_property_read_u32(np, "max-x", &val)) {
     	dev_err(&client->dev, "no max-x defined\n");
     	return -EINVAL;
@@ -2811,10 +2838,10 @@ static int goodix_ts_probe(struct i2c_client *client)
         GTP_ERROR("GTP init panel failed.");
         //ts->abs_x_max = GTP_MAX_WIDTH;
         //ts->abs_y_max = GTP_MAX_HEIGHT;
-        ts->int_trigger_type = GTP_INT_TRIGGER;
+        ts->int_trigger_type = gtp_int_trigger_cfg;
     }
-    
-    ts->irq_flags = ts->int_trigger_type ? IRQF_TRIGGER_FALLING : IRQF_TRIGGER_RISING;
+
+    ts->irq_flags = gtp_int_trigger_cfg ? IRQF_TRIGGER_FALLING : IRQF_TRIGGER_RISING;
     // Create proc file system
 #if 0
 	gt91xx_config_proc = proc_create(GT91XX_CONFIG_PROC_FILE, 0664, NULL, &config_proc_ops);
@@ -2858,8 +2885,18 @@ static int goodix_ts_probe(struct i2c_client *client)
 
     if (of_property_read_bool(np, "wakeup-source"))
     {
+        int wake_ret;
+
         device_init_wakeup(&client->dev, 1);
-        enable_irq_wake(ts->irq);
+        wake_ret = enable_irq_wake(ts->irq);
+        if (wake_ret)
+        {
+            GTP_ERROR("enable_irq_wake(%d) failed: %d", ts->irq, wake_ret);
+        }
+        else
+        {
+            GTP_INFO("touch wakeup enabled on irq %d", ts->irq);
+        }
     }
 
 #if GTP_CREATE_WR_NODE
