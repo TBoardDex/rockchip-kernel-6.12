@@ -1,5 +1,103 @@
 /*
- * MIPI DSI panel on CON15 for RK3588S TBoard-R5A (standard 15Pin MIPI DSI)
+ * Display / multimedia configuration for RK3588S TBoard-R5A
+ *   - VDPU (video decoder)
+ *   - VOP2 + VP0..VP3
+ *   - HDMI0 / DP0 / MIPI DSI0
+ *
+ * VP assignment:
+ *   HDMI0      -> VP0 (hdptxphy0)
+ *   DP0        -> VP2 (usbdp_phy0, dp0m0 pins)
+ *   MIPI DSI0  -> VP3 (mipi_dcphy0, CON15 Raspberry Pi 7" 800x480 touchscreen)
+ *
+ * Included by rk3588s-TBoard-R5A.dts after the SoC dtsi.
+ */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+#include <dt-bindings/display/drm_mipi_dsi.h>
+#include <dt-bindings/display/rockchip_vop.h>
+
+/* ===================== VDPU (video decoder) ===================== */
+&vdpu {
+	status = "okay";
+};
+
+&vdpu_mmu {
+	status = "okay";
+};
+
+/* ===================== VOP / VP ===================== */
+&vop {
+	assigned-clock-rates = <800000000>;
+	status = "okay";
+};
+
+&vop_mmu {
+	status = "okay";
+};
+
+/* vp0 & vp1 splice for 8K output */
+&vp0 {
+	cursor-win-id=<ROCKCHIP_VOP2_CLUSTER0>;
+	rockchip,plane-mask = <(1 << ROCKCHIP_VOP2_CLUSTER0 | 1 << ROCKCHIP_VOP2_ESMART0)>;
+	rockchip,primary-plane = <ROCKCHIP_VOP2_ESMART0>;
+};
+
+&vp1 {
+	cursor-win-id=<ROCKCHIP_VOP2_CLUSTER1>;
+	rockchip,plane-mask = <(1 << ROCKCHIP_VOP2_CLUSTER1 | 1 << ROCKCHIP_VOP2_ESMART1)>;
+	rockchip,primary-plane = <ROCKCHIP_VOP2_ESMART1>;
+};
+
+&vp2 {
+	cursor-win-id=<ROCKCHIP_VOP2_CLUSTER2>;
+	rockchip,plane-mask = <(1 << ROCKCHIP_VOP2_CLUSTER2 | 1 << ROCKCHIP_VOP2_ESMART2)>;
+	rockchip,primary-plane = <ROCKCHIP_VOP2_ESMART2>;
+};
+
+&vp3 {
+	cursor-win-id=<ROCKCHIP_VOP2_CLUSTER3>;
+	rockchip,plane-mask = <(1 << ROCKCHIP_VOP2_CLUSTER3 | 1 << ROCKCHIP_VOP2_ESMART3)>;
+	rockchip,primary-plane = <ROCKCHIP_VOP2_ESMART3>;
+};
+
+/* ===================== HDMI0 (VP0) ===================== */
+&display_subsystem {
+	clocks = <&hdptxphy0>;
+	clock-names = "hdmi0_phy_pll";
+};
+
+&hdmi0 {
+	enable-gpios = <&gpio4 RK_PB6 GPIO_ACTIVE_HIGH>;
+	pinctrl-0 = <&hdmim0_tx0_cec &hdmim0_tx0_hpd &hdmim0_tx0_scl &hdmim0_tx0_sda>;
+	status = "okay";
+};
+
+&hdmi0_in_vp0 {
+	status = "okay";
+};
+
+&hdptxphy0 {
+	status = "okay";
+};
+
+&route_hdmi0 {
+	connect = <&vp0_out_hdmi0>;
+	status = "okay";
+};
+
+/* ===================== DP0 (VP2) ===================== */
+&dp0 {
+	status = "okay";
+	pinctrl-0 = <&dp0m0_pins>;
+	pinctrl-names = "default";
+};
+
+&dp0_in_vp2 {
+	status = "okay";
+};
+
+/* ===================== MIPI DSI0 (VP3) =====================
+ * MIPI DSI panel on CON15 (standard 15Pin MIPI DSI)
  *
  * Hardware:
  *   LCD_PWREN_H = GPIO3_C2 -> U24 load switch EN -> VCC_MIPI (active high)
@@ -12,13 +110,7 @@
  * This is driven by panel-raspberrypi-touchscreen.c (CONFIG_DRM_PANEL_RASPBERRYPI_TOUCHSCREEN),
  * which powers the bridge via I2C 0x45 and configures the TC358762 via DSI
  * generic writes. A plain DCS init sequence (simple-panel-dsi) will NOT work.
- *
- * Included by rk3588s-TBoard-R5A.dts after the SoC dtsi.
  */
-#include <dt-bindings/gpio/gpio.h>
-#include <dt-bindings/pinctrl/rockchip.h>
-#include <dt-bindings/display/drm_mipi_dsi.h>
-
 / {
 	vcc3v3_lcd_n: vcc3v3-lcd0-n {
 		compatible = "regulator-fixed";
