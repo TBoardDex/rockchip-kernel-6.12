@@ -9,7 +9,7 @@
 };
 
 &csi2_dphy0 {
-	status = "disabled";
+	status = "okay";
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -80,7 +80,7 @@
 
 	dw9714_p1: dw9714-p1@c {
 		compatible = "dongwoon,dw9714";
-		status = "disabled";
+		status = "okay";
 		reg = <0x0c>;
 		rockchip,camera-module-index = <0>;
 		rockchip,vcm-start-current = <10>;
@@ -91,7 +91,7 @@
 
 	ov13855_1: ov13855-1@36 {
 		compatible = "ovti,ov13855";
-		status = "disabled";
+		status = "okay";
 		reg = <0x36>;
 		clocks = <&cru CLK_MIPI_CAMARAOUT_M1>;
 		clock-names = "xvclk";
@@ -114,7 +114,7 @@
 };
 
 &mipi2_csi2 {
-	status = "disabled";
+	status = "okay";
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -140,7 +140,7 @@
 };
 
 &rkcif_mipi_lvds2 {
-	status = "disabled";
+	status = "okay";
 	port {
 		cif_mipi_in2: endpoint {
 			remote-endpoint = <&mipi2_csi2_output>;
@@ -149,7 +149,7 @@
 };
 
 &rkcif_mipi_lvds2_sditf {
-	status = "disabled";
+	status = "okay";
 	port {
 		mipi2_lvds_sditf: endpoint {
 			remote-endpoint = <&isp0_vir1>;
@@ -158,7 +158,7 @@
 };
 
 &rkisp0_vir1 {
-	status = "disabled";
+	status = "okay";
 	port {
 		#address-cells = <1>;
 		#size-cells = <0>;

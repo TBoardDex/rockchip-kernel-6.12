@@ -71,7 +71,7 @@
 	        clocks = <&ext_cam_imx219_clk>;
 	        clock-names = "xvclk";
 	        pwdn-gpios = <&gpio1 RK_PC2 GPIO_ACTIVE_LOW>;
-	        rockchip,camera-module-index = <0>;
+	        rockchip,camera-module-index = <2>;
 	        rockchip,camera-module-facing = "back";
 	        rockchip,camera-module-name = "rpi-camera-v2";
 	        rockchip,camera-module-lens-name = "default";
